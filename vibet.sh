@@ -8,6 +8,10 @@ PID_FILE="$TMP_DIR/vibe_recorder.pid"
 WAV_FILE="$TMP_DIR/vibe_recorder.wav"
 RESP_FILE="$TMP_DIR/vibe_transcribe.out"
 LOG_FILE="$HOME/vibe.log"
+VIBE_BIN="${VIBE_BIN:-vibe}"
+VIBE_SERVER_ARGS="${VIBE_SERVER_ARGS:---server}"
+VIBE_SERVER_WAIT="${VIBE_SERVER_WAIT:-3}"
+PROBE_LAST_HTTP_CODE="000"
 
 RATE=16000
 LANG="ru"
@@ -75,7 +79,7 @@ transcribe() {
       temperature: 0.0,
       sampling_strategy: "beam_search",
       sampling_bestof_or_beam_size: 5,
-      init_prompt: "ничего не добавляй. только то что надиктовал.",
+      init_prompt: "Точная транскрипция без добавлений: не дополняй, не переводь, не вставляй титры/кредиты/имена/ссылки. Только слышимый текст пользователя.",
       max_text_ctx: 2048,
       n_threads: 4,
       word_timestamps: false
@@ -119,7 +123,7 @@ paste_clipboard() {
   log "PASTE_CLIPBOARD: ${text}"
   if [[ "${XDG_SESSION_TYPE:-wayland}" == "wayland" ]]; then
     printf "%s" "$text" | wl-copy --trim-newline
-    wtype -M ctrl v -m ctrl
+    wtype -M ctrl -M shift v -m shift -m ctrl
   else
     printf "%s" "$text" | xclip -selection clipboard
     xdotool key --clearmodifiers ctrl+v
@@ -166,31 +170,34 @@ stop_record() {
   rm -f "$WAV_FILE" "$RESP_FILE" 2> /dev/null || true
 }
 
-health_check() {
+probe_server() {
   local base="${VIBE_BASE:-http://127.0.0.1:3022}"
-  local tmp_json="/tmp/vibe_health.$$.$RANDOM.json"
-  local code="000" body="" text=""
+  local code="000"
 
-  # 1) Сервер вообще жив? Пробуем /health, затем /models, затем /docs, затем /
+  PROBE_LAST_HTTP_CODE="000"
   for path in "/health" "/models" "/docs" "/"; do
-    code="$(curl -sS -m 3 -o "$tmp_json" -w '%{http_code}' "$base$path" || echo "000")"
-    # считаем «сервер отвечает», если код в диапазоне 200..499 (ошибки 5xx = сервер мёртв/падает)
+    code="$(curl -sS -m 3 -o /dev/null -w '%{http_code}' "$base$path" || echo "000")"
     if [[ "$code" =~ ^[23][0-9][0-9]$ || "$code" =~ ^4[0-9][0-9]$ ]]; then
-      body="$(cat "$tmp_json" 2> /dev/null || true)"
-      break
+      PROBE_LAST_HTTP_CODE="$code"
+      return 0
     fi
   done
 
-  if [[ ! "$code" =~ ^[234][0-9][0-9]$ ]]; then
-    notify "[Health] ❌ Vibe не отвечает ($base)"
-    log "ERROR: health_check — нет ответа от $base (last_http=$code)"
-    rm -f "$tmp_json"
-    return 1
+  PROBE_LAST_HTTP_CODE="$code"
+  return 1
+}
+
+health_check() {
+  local base="${VIBE_BASE:-http://127.0.0.1:3022}"
+
+  if probe_server; then
+    log "OK: health_check — сервер доступен (http=$PROBE_LAST_HTTP_CODE)"
+    return 0
   fi
 
-  log "OK: health_check — сервер доступен (transcribe http=$code), аудио ок"
-  rm -f "$tmp_json"
-  return 0
+  notify "[Health] ❌ Vibe не отвечает ($base)"
+  log "ERROR: health_check — нет ответа от $base (last_http=$PROBE_LAST_HTTP_CODE)"
+  return 1
 }
 
 load_model() {
@@ -222,7 +229,45 @@ load_model() {
   return 0
 }
 
+ensure_vibe_server() {
+  local base="${VIBE_BASE:-http://127.0.0.1:3022}"
+
+  if probe_server; then
+    log "INFO: ensure_vibe_server — сервер уже запущен (http=$PROBE_LAST_HTTP_CODE)"
+    return 0
+  fi
+
+  if ! command -v "$VIBE_BIN" > /dev/null 2>&1; then
+    notify "[Health] ❌ Команда не найдена: $VIBE_BIN"
+    log "ERROR: ensure_vibe_server — бинарник не найден: $VIBE_BIN"
+    return 1
+  fi
+
+  local wait="$VIBE_SERVER_WAIT"
+  local args=()
+  if [[ -n "$VIBE_SERVER_ARGS" ]]; then
+    read -r -a args <<< "$VIBE_SERVER_ARGS"
+  fi
+
+  log "START_SERVER: $VIBE_BIN $VIBE_SERVER_ARGS"
+  "$VIBE_BIN" "${args[@]}" >> "$LOG_FILE" 2>&1 &
+  local pid=$!
+  log "START_SERVER_PID: $pid (wait ${wait}s)"
+  sleep "$wait"
+
+  if probe_server; then
+    log "OK: ensure_vibe_server — сервер поднят (http=$PROBE_LAST_HTTP_CODE)"
+    return 0
+  fi
+
+  notify "[Health] ❌ Vibe не поднялся ($base)"
+  log "ERROR: ensure_vibe_server — сервер не откликнулся (last_http=$PROBE_LAST_HTTP_CODE)"
+  return 1
+}
+
 toggle() {
+  ensure_vibe_server || exit 1
+
   if ! health_check; then
     exit 1
   fi
