@@ -114,6 +114,19 @@ transcribe() {
   text="$(printf "%s" "$text" | tr -d '\r' \
     | sed -E 's/^[[:space:]]+|[[:space:]]+$//g; s/\b(э+|м+|а+)\b[[:space:]]*/ /gi; s/[[:space:]]{2,}/ /g')"
 
+  # Удаление артефактов транскрипции (титры, кредиты, имена редакторов)
+  text="$(printf "%s" "$text" | sed -E \
+    -e 's/[Рр]едактор[[:space:]]+субтитров[^.]*\.?//g' \
+    -e 's/[Кк]орректор[^.]*\.?//g' \
+    -e 's/[Сс]убтитры[[:space:]]+создавал[^.]*\.?//g' \
+    -e 's/[АA]\.[[:space:]]*[СSS][^[:space:]]*//g' \
+    -e 's/[АA]\.[[:space:]]*[ЕE][^[:space:]]*//g' \
+    -e 's/[Dd]ima[Tt]orzok//g' \
+    -e 's/\\D0[СS][^[:space:]]*//g' \
+    -e 's/\\D0[ЕE][^[:space:]]*//g' \
+    -e 's/[[:space:]]{2,}/ /g' \
+    -e 's/^[[:space:]]+|[[:space:]]+$//g')"
+
   log "TEXT_EXTRACTED: ${text}"
   printf "%s" "$text"
 }
