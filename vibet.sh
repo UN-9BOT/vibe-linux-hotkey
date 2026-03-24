@@ -8,8 +8,6 @@ PID_FILE="$TMP_DIR/vibe_recorder.pid"
 WAV_FILE="$TMP_DIR/vibe_recorder.wav"
 RESP_FILE="$TMP_DIR/vibe_transcribe.out"
 LOG_FILE="$HOME/vibe.log"
-VIBE_BIN="${VIBE_BIN:-vibe}"
-VIBE_SERVER_ARGS="${VIBE_SERVER_ARGS:---server}"
 VIBE_SERVER_WAIT="${VIBE_SERVER_WAIT:-3}"
 PROBE_LAST_HTTP_CODE="000"
 
@@ -33,9 +31,31 @@ else
 fi
 NOTIFY_SEND="$(command -v notify-send || true)"
 
+if [[ -z "${VIBE_BIN:-}" ]]; then
+  VIBE_BIN="sona"
+fi
+
 ts() { date +"%Y-%m-%d %H:%M:%S%z"; }
 log() { printf "[%s] %s\n" "$(ts)" "$*" >> "$LOG_FILE"; }
 log_sep() { printf -- "-----------------------------\n" >> "$LOG_FILE"; }
+
+base_host() {
+  local base="${VIBE_BASE:-http://127.0.0.1:3022}"
+  base="${base#*://}"
+  base="${base%%/*}"
+  printf "%s" "${base%%:*}"
+}
+
+base_port() {
+  local base="${VIBE_BASE:-http://127.0.0.1:3022}"
+  base="${base#*://}"
+  base="${base%%/*}"
+  if [[ "$base" == *:* ]]; then
+    printf "%s" "${base##*:}"
+  else
+    printf "80"
+  fi
+}
 
 notify() {
   log "NOTICE: $1"
@@ -66,33 +86,25 @@ start_record() {
 
 transcribe() {
   local wav="$1"
-  local json
-  json=$(
-    jq -n \
-      --arg p "$wav" \
-      --arg l "$LANG" \
-      '{
-      path: $p,
-      lang: $l,
-      translate: false,
-      verbose: false,
-      temperature: 0.0,
-      sampling_strategy: "beam_search",
-      sampling_bestof_or_beam_size: 5,
-      init_prompt: "Точная транскрипция без добавлений: не дополняй, не переводь, не вставляй титры/кредиты/имена/ссылки. Только слышимый текст пользователя.",
-      max_text_ctx: 2048,
-      n_threads: 4,
-      word_timestamps: false
-    }'
-  )
+  local prompt="Точная транскрипция без добавлений. Не вставляй титры/кредиты/имена/ссылки. Output only the requested content. No introductions, explanations, or commentary."
 
   log_sep
-  log "REQUEST: POST ${VIBE_BASE}/transcribe"
-  log "REQUEST_BODY(JSON): $json"
-
-  if ! curl -sS -m 300 -H "Content-Type: application/json" \
-    -d "$json" "$VIBE_BASE/transcribe" > "$RESP_FILE"; then
-    log "ERROR: curl to /transcribe failed"
+  log "REQUEST: POST ${VIBE_BASE}/v1/audio/transcriptions"
+  if ! curl -sS -m 300 \
+    -F "file=@${wav}" \
+    -F "language=${LANG}" \
+    -F "translate=false" \
+    -F "temperature=0" \
+    -F "sampling_strategy=beam_search" \
+    -F "beam_size=5" \
+    -F "max_text_ctx=2048" \
+    -F "n_threads=4" \
+    -F "word_timestamps=false" \
+    -F "stream=false" \
+    -F "response_format=json" \
+    -F "prompt=${prompt}" \
+    "${VIBE_BASE}/v1/audio/transcriptions" > "$RESP_FILE"; then
+    log "ERROR: curl to /v1/audio/transcriptions failed"
     notify "[Error] request"
     return 1
   fi
@@ -188,7 +200,7 @@ probe_server() {
   local code="000"
 
   PROBE_LAST_HTTP_CODE="000"
-  for path in "/health" "/models" "/docs" "/"; do
+  for path in "/health" "/ready" "/v1/models" "/models" "/docs" "/" "/openapi.json"; do
     code="$(curl -sS -m 3 -o /dev/null -w '%{http_code}' "$base$path" || echo "000")"
     if [[ "$code" =~ ^[23][0-9][0-9]$ || "$code" =~ ^4[0-9][0-9]$ ]]; then
       PROBE_LAST_HTTP_CODE="$code"
@@ -214,11 +226,10 @@ health_check() {
 }
 
 load_model() {
-  # Требует: переменные VIBE_BASE, MODEL_PATH (или дефолт ниже), GPU_DEVICE (дефолт 0),
-  # утилиты: curl, jq; функции: notify, log (как в твоём скрипте).
+  # Требует: переменные VIBE_BASE, MODEL_PATH (или дефолт ниже),
+  # утилиты: curl, jq; функции: notify, log.
   local base="${VIBE_BASE:-http://127.0.0.1:3022}"
   local model="${MODEL_PATH:-/home/unbot/.local/share/github.com.thewh1teagle.vibe/ggml-large-v3-turbo.bin}"
-  local gpu="${GPU_DEVICE:-0}"
   local tmp="/tmp/vibe_load.$$.$RANDOM.json"
   local payload code body
 
@@ -228,18 +239,47 @@ load_model() {
     return 1
   fi
 
-  payload="$(jq -n --arg p "$model" --argjson g "$gpu" '{gpu_device:$g, model_path:$p}')"
-  log "LOAD_MODEL REQUEST: POST $base/load"
+  payload="$(jq -n --arg p "$model" '{path:$p}')"
+  log "LOAD_MODEL REQUEST: POST $base/v1/models/load"
   log "LOAD_MODEL BODY: $payload"
 
   code="$(curl -sS -m 300 -H 'Content-Type: application/json' -d "$payload" \
-    -o "$tmp" -w '%{http_code}' "$base/load" || echo "000")"
+    -o "$tmp" -w '%{http_code}' "$base/v1/models/load" || echo "000")"
   body="$(cat "$tmp" 2> /dev/null || true)"
   log "LOAD_MODEL RESPONSE($code): $body"
+
+  if [[ ! "$code" =~ ^2[0-9][0-9]$ ]]; then
+    notify "[Load] ❌ Ошибка загрузки модели ($code)"
+    rm -f "$tmp"
+    return 1
+  fi
 
   notify "[Load] ✅ Модель загружена"
   rm -f "$tmp"
   return 0
+}
+
+start_server_attempt() {
+  local wait="$1"
+  shift
+  local args=("$@")
+
+  log "START_SERVER: $VIBE_BIN ${args[*]}"
+  "$VIBE_BIN" "${args[@]}" >> "$LOG_FILE" 2>&1 &
+  local pid=$!
+  log "START_SERVER_PID: $pid (wait ${wait}s)"
+  sleep "$wait"
+
+  if probe_server; then
+    log "OK: ensure_vibe_server — сервер поднят (http=$PROBE_LAST_HTTP_CODE)"
+    return 0
+  fi
+
+  if kill -0 "$pid" 2> /dev/null; then
+    kill "$pid" 2> /dev/null || true
+  fi
+  wait "$pid" 2> /dev/null || true
+  return 1
 }
 
 ensure_vibe_server() {
@@ -258,18 +298,12 @@ ensure_vibe_server() {
 
   local wait="$VIBE_SERVER_WAIT"
   local args=()
-  if [[ -n "$VIBE_SERVER_ARGS" ]]; then
+  if [[ -n "${VIBE_SERVER_ARGS:-}" ]]; then
     read -r -a args <<< "$VIBE_SERVER_ARGS"
+  else
+    args=(serve --host "$(base_host)" --port "$(base_port)")
   fi
-
-  log "START_SERVER: $VIBE_BIN $VIBE_SERVER_ARGS"
-  "$VIBE_BIN" "${args[@]}" >> "$LOG_FILE" 2>&1 &
-  local pid=$!
-  log "START_SERVER_PID: $pid (wait ${wait}s)"
-  sleep "$wait"
-
-  if probe_server; then
-    log "OK: ensure_vibe_server — сервер поднят (http=$PROBE_LAST_HTTP_CODE)"
+  if [[ "${#args[@]}" -gt 0 ]] && start_server_attempt "$wait" "${args[@]}"; then
     return 0
   fi
 
